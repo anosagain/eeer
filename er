@@ -1,0 +1,826 @@
+-- LocalScript (StarterPlayerScripts)
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Clean up any leftover UI / hover anchor from a previous run
+local oldGui = playerGui:FindFirstChild("GiftFarmGui")
+if oldGui then
+	oldGui:Destroy()
+end
+local oldAnchor = workspace:FindFirstChild("FarmHoverAnchor")
+if oldAnchor then
+	oldAnchor:Destroy()
+end
+
+local TWEEN_SPEED = 100 -- studs per second
+local ENEMY_AGGRO_RADIUS = 50 -- studs
+
+-- Configurable positioning & hitbox settings
+local PLAYER_VERTICAL_OFFSET = 10 -- studs above target
+local PLAYER_HORIZONTAL_OFFSET = 6 -- studs horizontally behind/offset from target
+local HITBOX_SIZE = Vector3.new(18, 18, 18) -- expanded hitbox synced to M1 swings
+local ANCHOR_ENEMY_HEADS = false -- keep false to avoid interfering with server-side hit detection
+
+-- Optional args if Character.Combat.Remote is present
+local COMBAT_REMOTE_ARGS = {}
+
+-- Diagnostics
+local DEBUG_LOGS = true
+local DIAG_INTERVAL = 1.0
+
+local enabled = false
+local killed = false
+local attackCooldown = 0.1
+local activeTween: Tween? = nil
+local anchorPart: Part? = nil
+local connections: { RBXScriptConnection } = {}
+local expandedParts: { [BasePart]: { Size: Vector3, CanCollide: boolean, Transparency: number, Massless: boolean, Anchored: boolean } } = {}
+
+-- Track enemies that already existed before breaking the gift
+local preBreakEnemies: { [Instance]: boolean } = {}
+local newlySpawnedEnemies: { [Instance]: boolean } = {}
+
+local lastGiftAttackTime = 0
+local lastEnemyAttackTime = 0
+local lastEquipAttemptTime = 0
+local EQUIP_RETRY_INTERVAL = 0.2
+
+local diagStats = {
+	lastReport = os.clock(),
+	remoteCalls = 0,
+	hitCalls = 0,
+	activateCalls = 0,
+	missingToolSkips = 0,
+	cooldownSkips = 0,
+	equipFailures = 0,
+	filteredOutEnemies = 0,
+	maxDrift = 0,
+}
+
+local function diagLog(msg: string)
+	if DEBUG_LOGS and not killed then
+		print("[GiftFarm][DIAG] " .. msg)
+	end
+end
+
+local function flushDiagnostics(context: string)
+	if not DEBUG_LOGS then
+		return
+	end
+	local now = os.clock()
+	local elapsed = now - diagStats.lastReport
+	if elapsed >= DIAG_INTERVAL then
+		diagLog(string.format(
+			"%s | dt=%.2fs remote=%d hits=%d activate=%d noTool=%d cdSkip=%d equipFail=%d filtered=%d maxDrift=%.2f",
+			context,
+			elapsed,
+			diagStats.remoteCalls,
+			diagStats.hitCalls,
+			diagStats.activateCalls,
+			diagStats.missingToolSkips,
+			diagStats.cooldownSkips,
+			diagStats.equipFailures,
+			diagStats.filteredOutEnemies,
+			diagStats.maxDrift
+		))
+		diagStats.lastReport = now
+		diagStats.remoteCalls = 0
+		diagStats.hitCalls = 0
+		diagStats.activateCalls = 0
+		diagStats.missingToolSkips = 0
+		diagStats.cooldownSkips = 0
+		diagStats.equipFailures = 0
+		diagStats.filteredOutEnemies = 0
+		diagStats.maxDrift = 0
+	end
+end
+
+-- Simple GUI with toggle switch, attack cooldown input, and Kill Script button
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "GiftFarmGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local panel = Instance.new("Frame")
+panel.Name = "ControlPanel"
+panel.Size = UDim2.fromOffset(216, 136)
+panel.Position = UDim2.fromScale(0.03, 0.5)
+panel.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+panel.BorderSizePixel = 0
+panel.Parent = screenGui
+
+local panelCorner = Instance.new("UICorner")
+panelCorner.CornerRadius = UDim.new(0, 8)
+panelCorner.Parent = panel
+
+local toggleButton = Instance.new("TextButton")
+toggleButton.Name = "ToggleSwitch"
+toggleButton.Size = UDim2.new(1, -16, 0, 38)
+toggleButton.Position = UDim2.fromOffset(8, 8)
+toggleButton.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+toggleButton.TextColor3 = Color3.fromRGB(240, 240, 240)
+toggleButton.Font = Enum.Font.GothamBold
+toggleButton.TextSize = 14
+toggleButton.Text = "Auto Gift: OFF"
+toggleButton.Parent = panel
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 6)
+toggleCorner.Parent = toggleButton
+
+local cdLabel = Instance.new("TextLabel")
+cdLabel.Size = UDim2.new(0.58, -8, 0, 32)
+cdLabel.Position = UDim2.fromOffset(8, 52)
+cdLabel.BackgroundTransparency = 1
+cdLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+cdLabel.Font = Enum.Font.Gotham
+cdLabel.TextSize = 12
+cdLabel.TextXAlignment = Enum.TextXAlignment.Left
+cdLabel.Text = "Attack CD (s):"
+cdLabel.Parent = panel
+
+local cdInput = Instance.new("TextBox")
+cdInput.Name = "CooldownBox"
+cdInput.Size = UDim2.new(0.42, -8, 0, 32)
+cdInput.Position = UDim2.new(0.58, 0, 0, 52)
+cdInput.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
+cdInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+cdInput.Font = Enum.Font.GothamBold
+cdInput.TextSize = 13
+cdInput.ClearTextOnFocus = false
+cdInput.Text = string.format("%.2f", attackCooldown)
+cdInput.Parent = panel
+
+local cdCorner = Instance.new("UICorner")
+cdCorner.CornerRadius = UDim.new(0, 6)
+cdCorner.Parent = cdInput
+
+local killButton = Instance.new("TextButton")
+killButton.Name = "KillScriptButton"
+killButton.Size = UDim2.new(1, -16, 0, 34)
+killButton.Position = UDim2.fromOffset(8, 92)
+killButton.BackgroundColor3 = Color3.fromRGB(145, 35, 45)
+killButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+killButton.Font = Enum.Font.GothamBold
+killButton.TextSize = 13
+killButton.Text = "Kill Script"
+killButton.Parent = panel
+
+local killCorner = Instance.new("UICorner")
+killCorner.CornerRadius = UDim.new(0, 6)
+killCorner.Parent = killButton
+
+local function getRootPart(model: Instance?): BasePart?
+	if not model then
+		return nil
+	end
+	if model:IsA("BasePart") then
+		return model
+	end
+	return model:FindFirstChild("HumanoidRootPart") :: BasePart?
+		or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function restoreHitboxes()
+	for part, original in pairs(expandedParts) do
+		if part and part.Parent then
+			part.Size = original.Size
+			part.CanCollide = original.CanCollide
+			part.Transparency = original.Transparency
+			part.Massless = original.Massless
+			part.Anchored = original.Anchored
+		end
+	end
+	table.clear(expandedParts)
+end
+
+local function clearEnemySnapshots()
+	table.clear(preBreakEnemies)
+	table.clear(newlySpawnedEnemies)
+end
+
+local function snapshotExistingEnemies()
+	clearEnemySnapshots()
+	local enemiesFolder = workspace:FindFirstChild("Enemies")
+	if not enemiesFolder then
+		return
+	end
+	for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+		preBreakEnemies[enemy] = true
+	end
+end
+
+local function setCharacterHover(hovering: boolean)
+	local character = player.Character
+	local root = getRootPart(character)
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+	if hovering and root and not killed then
+		if not anchorPart or not anchorPart.Parent then
+			local p = Instance.new("Part")
+			p.Name = "FarmHoverAnchor"
+			p.Size = Vector3.new(2, 1, 2)
+			p.Anchored = true
+			p.CanCollide = false
+			p.Transparency = 1
+			p.CFrame = root.CFrame
+			p.Parent = workspace
+			anchorPart = p
+		end
+
+		if humanoid then
+			humanoid.PlatformStand = true
+			humanoid.AutoRotate = false
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	else
+		if anchorPart then
+			anchorPart:Destroy()
+			anchorPart = nil
+		end
+		if humanoid then
+			humanoid.PlatformStand = false
+			humanoid.AutoRotate = true
+		end
+	end
+end
+
+local function applyCooldownFromInput()
+	local parsed = tonumber(cdInput.Text)
+	if parsed and parsed >= 0 then
+		attackCooldown = parsed
+		diagLog(string.format("Cooldown updated to %.4fs", attackCooldown))
+	end
+	cdInput.Text = string.format("%.2f", attackCooldown)
+end
+
+table.insert(connections, cdInput.FocusLost:Connect(applyCooldownFromInput))
+
+table.insert(connections, toggleButton.MouseButton1Click:Connect(function()
+	if killed then
+		return
+	end
+	enabled = not enabled
+	if enabled then
+		toggleButton.Text = "Auto Gift: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(35, 135, 75)
+		setCharacterHover(true)
+		diagLog("Enabled")
+	else
+		toggleButton.Text = "Auto Gift: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		if activeTween then
+			activeTween:Cancel()
+			activeTween = nil
+		end
+		setCharacterHover(false)
+		restoreHitboxes()
+		clearEnemySnapshots()
+		diagLog("Disabled")
+	end
+end))
+
+local function killScript()
+	if killed then
+		return
+	end
+	killed = true
+	enabled = false
+
+	if activeTween then
+		activeTween:Cancel()
+		activeTween = nil
+	end
+
+	setCharacterHover(false)
+	restoreHitboxes()
+	clearEnemySnapshots()
+
+	for _, conn in ipairs(connections) do
+		if conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+
+	if screenGui and screenGui.Parent then
+		screenGui:Destroy()
+	end
+
+	if script and typeof(script) == "Instance" then
+		script:Destroy()
+	end
+end
+
+if typeof(STATE) == "table" and STATE.onCleanup then
+	STATE.onCleanup(killScript)
+end
+
+table.insert(connections, killButton.MouseButton1Click:Connect(killScript))
+
+table.insert(connections, player.CharacterAdded:Connect(function()
+	if enabled and not killed then
+		task.wait(0.2)
+		setCharacterHover(true)
+	end
+end))
+
+local function getGiftPart(gift: Instance): BasePart?
+	if gift:IsA("BasePart") then
+		return gift
+	end
+	if gift:IsA("Model") then
+		return gift.PrimaryPart or gift:FindFirstChild("Core") :: BasePart? or gift:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return gift:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function getNearestGift(): (Instance?, BasePart?)
+	local root = getRootPart(player.Character)
+	local folder = workspace:FindFirstChild("ChristmasGiftBoxes")
+	if not root or not folder then
+		return nil, nil
+	end
+
+	local bestGift: Instance? = nil
+	local bestPart: BasePart? = nil
+	local bestDist = math.huge
+
+	for _, child in ipairs(folder:GetChildren()) do
+		if child.Name == "ChristmasGiftBox" then
+			local part = getGiftPart(child)
+			if part then
+				local dist = (part.Position - root.Position).Magnitude
+				if dist < bestDist then
+					bestDist = dist
+					bestGift = child
+					bestPart = part
+				end
+			end
+		end
+	end
+
+	return bestGift, bestPart
+end
+
+local function isCombatOrMeleeTool(item: Instance): boolean
+	return item:IsA("Tool") and (item.Name == "Combat" or string.lower(item.ToolTip) == "melee")
+end
+
+local function findMeleeTool(): Tool?
+	local character = player.Character
+	if character then
+		for _, item in ipairs(character:GetChildren()) do
+			if isCombatOrMeleeTool(item) then
+				return item :: Tool
+			end
+		end
+	end
+
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if isCombatOrMeleeTool(item) then
+				return item :: Tool
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getEquippedMeleeTool(): Tool?
+	local character = player.Character
+	if not character then
+		return nil
+	end
+	for _, item in ipairs(character:GetChildren()) do
+		if isCombatOrMeleeTool(item) then
+			return item :: Tool
+		end
+	end
+	return nil
+end
+
+local function ensureMeleeEquipped(force: boolean?): Tool?
+	local equipped = getEquippedMeleeTool()
+	if equipped and not force then
+		return equipped
+	end
+
+	local now = os.clock()
+	if not force and (now - lastEquipAttemptTime) < EQUIP_RETRY_INTERVAL then
+		return equipped
+	end
+	lastEquipAttemptTime = now
+
+	local tool = findMeleeTool()
+	if not tool then
+		diagStats.equipFailures += 1
+		diagLog("No Combat/melee tool found in Character or Backpack")
+		return nil
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if character and humanoid and tool.Parent ~= character then
+		humanoid:EquipTool(tool)
+		local deadline = os.clock() + 0.08
+		while os.clock() < deadline and tool.Parent ~= character do
+			RunService.Heartbeat:Wait()
+		end
+	end
+
+	equipped = getEquippedMeleeTool()
+	if not equipped then
+		diagStats.equipFailures += 1
+		diagLog("EquipTool did not confirm Combat/melee tool in Character")
+		return nil
+	end
+
+	local equipEvent = equipped:FindFirstChild("EquipEvent")
+	if equipEvent and equipEvent:IsA("RemoteEvent") then
+		equipEvent:FireServer(true)
+	end
+
+	return equipped
+end
+
+local function tweenToPosition(targetCFrame: CFrame): boolean
+	local root = getRootPart(player.Character)
+	if not root then
+		return false
+	end
+
+	setCharacterHover(true)
+	if anchorPart then
+		anchorPart.CFrame = root.CFrame
+	end
+
+	local distance = (targetCFrame.Position - root.Position).Magnitude
+	if distance <= 1 then
+		root.CFrame = targetCFrame
+		if anchorPart then
+			anchorPart.CFrame = targetCFrame
+		end
+		return true
+	end
+
+	local duration = distance / TWEEN_SPEED
+	local info = TweenInfo.new(duration, Enum.EasingStyle.Linear)
+	local targetHolder = anchorPart or root
+	local tween = TweenService:Create(targetHolder, info, { CFrame = targetCFrame })
+	activeTween = tween
+
+	local completed = false
+	local conn = tween.Completed:Connect(function(state)
+		completed = (state == Enum.PlaybackState.Completed)
+	end)
+
+	tween:Play()
+	while tween.PlaybackState == Enum.PlaybackState.Playing do
+		if not enabled or killed then
+			tween:Cancel()
+			break
+		end
+		local curRoot = getRootPart(player.Character)
+		if curRoot and anchorPart then
+			curRoot.AssemblyLinearVelocity = Vector3.zero
+			curRoot.CFrame = anchorPart.CFrame
+		end
+		RunService.Heartbeat:Wait()
+	end
+
+	conn:Disconnect()
+	if activeTween == tween then
+		activeTween = nil
+	end
+
+	return completed
+end
+
+local registerAttackRemote: RemoteEvent? = nil
+local function getRegisterAttackRemote(): RemoteEvent?
+	if registerAttackRemote and registerAttackRemote.Parent then
+		return registerAttackRemote
+	end
+	local modules = ReplicatedStorage:FindFirstChild("Modules")
+	local net = modules and modules:FindFirstChild("Net")
+	local remote = net and net:FindFirstChild("RE/RegisterAttack")
+	if remote and remote:IsA("RemoteEvent") then
+		registerAttackRemote = remote
+	end
+	return registerAttackRemote
+end
+
+local function getCombatRemote(): RemoteEvent?
+	local character = player.Character
+	local combat = character and character:FindFirstChild("Combat")
+	local remote = combat and combat:FindFirstChild("Remote")
+	if remote and remote:IsA("RemoteEvent") then
+		return remote
+	end
+	return nil
+end
+
+local globalModule: { SendHitsToServer: ((BasePart, { any }) -> ())? }? = nil
+local function getSendHitsToServer()
+	if not globalModule then
+		local mod = ReplicatedStorage:FindFirstChild("Global")
+		if mod and mod:IsA("ModuleScript") then
+			local ok, res = pcall(require, mod)
+			if ok and type(res) == "table" then
+				globalModule = res
+			end
+		end
+	end
+	return globalModule and globalModule.SendHitsToServer
+end
+
+local function expandEnemyHitboxesForM1(enemies: { Instance })
+	for part in pairs(expandedParts) do
+		if not part or not part.Parent then
+			expandedParts[part] = nil
+		end
+	end
+
+	for _, enemy in ipairs(enemies) do
+		local candidates = {
+			enemy:FindFirstChild("HumanoidRootPart"),
+			enemy:FindFirstChild("Head"),
+		}
+		for _, part in ipairs(candidates) do
+			if part and part:IsA("BasePart") then
+				if not expandedParts[part] then
+					expandedParts[part] = {
+						Size = part.Size,
+						CanCollide = part.CanCollide,
+						Transparency = part.Transparency,
+						Massless = part.Massless,
+						Anchored = part.Anchored,
+					}
+				end
+				if part.Size ~= HITBOX_SIZE then
+					part.Size = HITBOX_SIZE
+				end
+				part.CanCollide = false
+				part.Transparency = 1
+				part.Massless = true
+				if part.Name == "Head" and ANCHOR_ENEMY_HEADS and not part.Anchored then
+					part.Anchored = true
+				end
+			end
+		end
+	end
+end
+
+local function tryAttack(phase: "gift" | "enemy", targets: { Instance }?, giftTarget: Instance?, giftPart: BasePart?): boolean
+	local now = os.clock()
+	local lastTime = if phase == "gift" then lastGiftAttackTime else lastEnemyAttackTime
+	if (now - lastTime) < attackCooldown then
+		diagStats.cooldownSkips += 1
+		return false
+	end
+
+	local equippedTool = ensureMeleeEquipped(false)
+	local combatRemote = getCombatRemote()
+	if not equippedTool and not combatRemote then
+		diagStats.missingToolSkips += 1
+		return false
+	end
+
+	if phase == "enemy" and targets and #targets > 0 then
+		expandEnemyHitboxesForM1(targets)
+	end
+
+	if phase == "gift" then
+		lastGiftAttackTime = now
+	else
+		lastEnemyAttackTime = now
+	end
+
+	if combatRemote then
+		combatRemote:FireServer(table.unpack(COMBAT_REMOTE_ARGS))
+		diagStats.remoteCalls += 1
+	end
+
+	local regAttack = getRegisterAttackRemote()
+	if regAttack then
+		regAttack:FireServer(0.4)
+		diagStats.remoteCalls += 1
+	end
+
+	local sendHits = getSendHitsToServer()
+	if sendHits then
+		if phase == "enemy" and targets and #targets > 0 then
+			local primaryPart: BasePart? = nil
+			local hitList = {}
+			for _, enemy in ipairs(targets) do
+				local eRoot = getRootPart(enemy)
+				if eRoot and eRoot.Parent then
+					if not primaryPart then
+						primaryPart = eRoot
+					end
+					table.insert(hitList, { enemy, eRoot })
+				end
+			end
+			if primaryPart then
+				sendHits(primaryPart, hitList)
+				diagStats.hitCalls += 1
+			end
+		elseif phase == "gift" and giftPart and giftPart.Parent then
+			local hitList = if giftTarget then { { giftTarget, giftPart } } else {}
+			sendHits(giftPart, hitList)
+			diagStats.hitCalls += 1
+		end
+	end
+
+	if equippedTool and typeof(equippedTool.Activate) == "function" then
+		local ok = pcall(function()
+			equippedTool:Activate()
+		end)
+		if ok then
+			diagStats.activateCalls += 1
+		end
+	end
+
+	return true
+end
+
+local function getNewEnemiesInRadius(origin: Vector3, radius: number): { Instance }
+	local enemiesFolder = workspace:FindFirstChild("Enemies")
+	if not enemiesFolder then
+		return {}
+	end
+
+	local nearby = {}
+	for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+		if preBreakEnemies[enemy] and not newlySpawnedEnemies[enemy] then
+			diagStats.filteredOutEnemies += 1
+			continue
+		end
+
+		local hum = enemy:FindFirstChildOfClass("Humanoid")
+		local root = getRootPart(enemy)
+		if root and root.Parent and (not hum or hum.Health > 0) then
+			if (root.Position - origin).Magnitude <= radius then
+				newlySpawnedEnemies[enemy] = true
+				table.insert(nearby, enemy)
+			end
+		else
+			newlySpawnedEnemies[enemy] = nil
+		end
+	end
+	return nearby
+end
+
+local function computeStandoffCFrame(targetPos: Vector3, forwardDir: Vector3): CFrame
+	local flatForward = Vector3.new(forwardDir.X, 0, forwardDir.Z)
+	if flatForward.Magnitude < 1e-3 then
+		flatForward = Vector3.new(0, 0, -1)
+	else
+		flatForward = flatForward.Unit
+	end
+
+	local standPos = targetPos
+		- (flatForward * PLAYER_HORIZONTAL_OFFSET)
+		+ Vector3.new(0, PLAYER_VERTICAL_OFFSET, 0)
+
+	return CFrame.lookAt(standPos, targetPos)
+end
+
+local function applyHoverCFrame(cf: CFrame)
+	if anchorPart then
+		anchorPart.CFrame = cf
+	end
+	local root = getRootPart(player.Character)
+	if root then
+		local drift = (root.Position - cf.Position).Magnitude
+		if drift > diagStats.maxDrift then
+			diagStats.maxDrift = drift
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = cf
+	end
+end
+
+-- Watch for enemies added after pre-break snapshot
+local enemiesFolder = workspace:FindFirstChild("Enemies")
+if enemiesFolder then
+	table.insert(connections, enemiesFolder.ChildAdded:Connect(function(child)
+		if enabled and not killed and not preBreakEnemies[child] then
+			newlySpawnedEnemies[child] = true
+			diagLog("Detected new post-gift enemy: " .. child.Name)
+		end
+	end))
+end
+
+-- Keep player locked to hover anchor every Heartbeat when enabled
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not enabled or killed then
+		return
+	end
+	local root = getRootPart(player.Character)
+	if root and anchorPart then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		if activeTween == nil then
+			root.CFrame = anchorPart.CFrame
+		end
+	end
+end))
+
+-- Main loop
+task.spawn(function()
+	while not killed do
+		if not enabled then
+			task.wait(0.15)
+			continue
+		end
+
+		local gift, giftPart = getNearestGift()
+		if not gift or not giftPart then
+			flushDiagnostics("idle")
+			task.wait(0.25)
+			continue
+		end
+
+		-- 1) Tween to the center of the gift at 100 studs/sec
+		local reachedCenter = tweenToPosition(CFrame.new(giftPart.Position))
+		if killed or not enabled or not reachedCenter or not gift.Parent then
+			continue
+		end
+
+		-- Snapshot existing enemies before breaking the gift so only new spawns are targeted
+		snapshotExistingEnemies()
+
+		-- 2) Ensure melee tool is equipped before attacking
+		ensureMeleeEquipped(true)
+
+		-- 3) Move in front of the gift and attack until it disappears
+		local lastGiftPos = giftPart.Position
+		while not killed and enabled and gift.Parent and giftPart.Parent do
+			lastGiftPos = giftPart.Position
+			local frontPos = giftPart.Position - (giftPart.CFrame.LookVector * 4)
+			applyHoverCFrame(CFrame.lookAt(frontPos, giftPart.Position))
+
+			tryAttack("gift", nil, gift, giftPart)
+			flushDiagnostics("gift_attack")
+			RunService.Heartbeat:Wait()
+		end
+
+		-- 4) After gift breaks, only target enemies that were NOT present before the gift broke
+		if not killed and enabled then
+			local targets = getNewEnemiesInRadius(lastGiftPos, ENEMY_AGGRO_RADIUS)
+			if #targets > 0 then
+				ensureMeleeEquipped(true)
+
+				local lockedAnchorPos: Vector3? = nil
+				local lockedForward = Vector3.new(0, 0, -1)
+
+				while not killed and enabled do
+					local root = getRootPart(player.Character)
+					if not root then
+						break
+					end
+
+					targets = getNewEnemiesInRadius(lockedAnchorPos or lastGiftPos, ENEMY_AGGRO_RADIUS)
+					if #targets == 0 then
+						restoreHitboxes()
+						clearEnemySnapshots()
+						break
+					end
+
+					local primary = targets[1]
+					local targetRoot = getRootPart(primary)
+					local targetHead = primary:FindFirstChild("Head") :: BasePart?
+					local currentTargetPos = (targetRoot and targetRoot.Position) or (targetHead and targetHead.Position)
+
+					if currentTargetPos then
+						if not lockedAnchorPos then
+							lockedAnchorPos = currentTargetPos
+							if targetRoot then
+								lockedForward = targetRoot.CFrame.LookVector
+							end
+						end
+						local standCF = computeStandoffCFrame(lockedAnchorPos, lockedForward)
+						applyHoverCFrame(standCF)
+					end
+
+					tryAttack("enemy", targets, nil, nil)
+					flushDiagnostics("enemy_attack")
+					RunService.Heartbeat:Wait()
+				end
+			else
+				clearEnemySnapshots()
+			end
+		end
+	end
+end)
